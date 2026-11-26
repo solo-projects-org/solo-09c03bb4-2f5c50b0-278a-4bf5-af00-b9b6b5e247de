@@ -170,6 +170,7 @@ def import_dataset(
         if not station:
             raise DatasetError(f"流水号 {seq} 缺少 station_code/工位")
         note = str(event.get("note") or "").strip()
+        strict = bool(event.get("strict", event.get("strict_flag", False)))
 
         batch_no: str | None = None
         if event_type == "process":
@@ -180,9 +181,9 @@ def import_dataset(
                 raise DatasetError(f"加工流水 {seq} 引用了不存在的批次 {batch_no}")
 
         conn.execute(
-            "INSERT INTO event(seq, event_type, batch_no, station_code, status, note) "
-            "VALUES (?, ?, ?, ?, 'active', ?)",
-            (seq, event_type, batch_no, station, note),
+            "INSERT INTO event(seq, event_type, batch_no, station_code, status, note, strict_flag) "
+            "VALUES (?, ?, ?, ?, 'active', ?, ?)",
+            (seq, event_type, batch_no, station, note, 1 if strict else 0),
         )
 
         if event_type == "acceptance":

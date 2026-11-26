@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -48,6 +49,11 @@ CREATE TABLE IF NOT EXISTS event (
     status TEXT NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'withdrawn')),
     note TEXT NOT NULL DEFAULT '',
+    -- Only meaningful for acceptance rows. A strict acceptance must have every
+    -- listed allergen present in the station residue immediately before it;
+    -- backfilling an earlier acceptance that breaks this is rejected.
+    strict_flag INTEGER NOT NULL DEFAULT 0
+        CHECK (strict_flag IN (0, 1)),
     created_version INTEGER,
     withdrawn_version INTEGER,
     CHECK (
@@ -99,6 +105,7 @@ CREATE TABLE IF NOT EXISTS acceptance_flow_item (
     station_code TEXT NOT NULL,
     cleared_allergens_json TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
+    strict_flag INTEGER NOT NULL DEFAULT 0 CHECK (strict_flag IN (0, 1)),
     PRIMARY KEY (version, seq)
 );
 
@@ -134,8 +141,66 @@ def connect(db_path: Path | str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _backfill_legacy_strict_flags(conn: sqlite3.Connection) -> None:
+    """Recover strict flags for databases created before the column existed.
+
+    The strict bit of a supplemented acceptance is preserved in the
+    supplement request snapshot stored on the change receipt. Acceptances
+    imported directly from seed data were never strict (the JSON importer
+    gained strict support together with this column) and therefore default
+    to 0.
+    """
+    receipts = conn.execute(
+        "SELECT request_json FROM change_receipt WHERE change_kind = 'supplement'"
+    ).fetchall()
+    for row in receipts:
+        try:
+            request = json.loads(row["request_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not request.get("strict"):
+            continue
+        seq = request.get("seq")
+        if seq is None:
+            continue
+        conn.execute(
+            "UPDATE event SET strict_flag = 1 WHERE seq = ? AND event_type = 'acceptance'",
+            (seq,),
+        )
+
+
+def run_migrations(conn: sqlite3.Connection) -> None:
+    """Idempotent ALTER TABLE migrations for pre-existing SQLite databases."""
+    event_columns = _table_columns(conn, "event")
+    if event_columns and "strict_flag" not in event_columns:
+        conn.execute("ALTER TABLE event ADD COLUMN strict_flag INTEGER NOT NULL DEFAULT 0")
+        _backfill_legacy_strict_flags(conn)
+
+    flow_columns = _table_columns(conn, "acceptance_flow_item")
+    if flow_columns and "strict_flag" not in flow_columns:
+        conn.execute(
+            "ALTER TABLE acceptance_flow_item ADD COLUMN strict_flag INTEGER NOT NULL DEFAULT 0"
+        )
+        # Snapshot rows mirror the current event flag at publication time.
+        conn.execute(
+            """
+            UPDATE acceptance_flow_item
+            SET strict_flag = (
+                SELECT COALESCE(e.strict_flag, 0)
+                FROM event e
+                WHERE e.seq = acceptance_flow_item.seq
+            )
+            """
+        )
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    run_migrations(conn)
 
 
 @contextmanager

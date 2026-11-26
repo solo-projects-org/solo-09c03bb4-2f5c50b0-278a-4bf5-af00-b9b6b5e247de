@@ -111,6 +111,7 @@ def acceptance_flow_for_version(conn: sqlite3.Connection, version: int) -> list[
                 "cleared_allergens": codes,
                 "allergen_details": [allergen_obj(conn, code) for code in codes],
                 "note": row["note"],
+                "strict": bool(row["strict_flag"]),
             }
         )
     return result
@@ -198,6 +199,7 @@ def list_events(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "station_code": row["station_code"],
                 "status": row["status"],
                 "note": row["note"],
+                "strict": bool(row["strict_flag"]) if row["event_type"] == "acceptance" else False,
                 "created_version": row["created_version"],
                 "withdrawn_version": row["withdrawn_version"],
                 "cleared_allergens": codes,
@@ -483,7 +485,7 @@ def write_missing_snapshot(
 
 def write_acceptance_flow_snapshot(conn: sqlite3.Connection, version: int) -> None:
     rows = conn.execute(
-        "SELECT seq, station_code, note FROM event "
+        "SELECT seq, station_code, note, strict_flag FROM event "
         "WHERE event_type = 'acceptance' AND status = 'active' ORDER BY seq"
     ).fetchall()
     for row in rows:
@@ -491,10 +493,17 @@ def write_acceptance_flow_snapshot(conn: sqlite3.Connection, version: int) -> No
         conn.execute(
             """
             INSERT INTO acceptance_flow_item(
-                version, seq, station_code, cleared_allergens_json, note
-            ) VALUES (?, ?, ?, ?, ?)
+                version, seq, station_code, cleared_allergens_json, note, strict_flag
+            ) VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (version, row["seq"], row["station_code"], json.dumps(codes, ensure_ascii=False), row["note"]),
+            (
+                version,
+                row["seq"],
+                row["station_code"],
+                json.dumps(codes, ensure_ascii=False),
+                row["note"],
+                int(row["strict_flag"]),
+            ),
         )
 
 
@@ -578,17 +587,24 @@ def collect_affected_seqs(
     return sorted(seen)
 
 
-def _previous_station_state(conn: sqlite3.Connection, station: str, before_seq: int) -> set[str]:
+def _previous_station_state(
+    conn: sqlite3.Connection,
+    station: str,
+    before_seq: int,
+    *,
+    exclude_seq: int | None = None,
+) -> set[str]:
     row = conn.execute(
         """
         SELECT e.seq AS seq, es.station_after_json AS json
         FROM event e
         LEFT JOIN event_state es ON es.seq = e.seq
         WHERE e.station_code = ? AND e.seq < ? AND e.status = 'active'
+          AND (? IS NULL OR e.seq != ?)
         ORDER BY e.seq DESC
         LIMIT 1
         """,
-        (station, before_seq),
+        (station, before_seq, exclude_seq, exclude_seq),
     ).fetchone()
     if row is None:
         return set()
@@ -674,6 +690,95 @@ def skipped_process_seqs(
         (target_seq,),
     ).fetchall()
     return [int(r["seq"]) for r in rows if int(r["seq"]) not in affected]
+
+
+def capture_strict_pre_states(
+    conn: sqlite3.Connection,
+    *,
+    new_seq: int,
+    station_code: str,
+    affected_seqs: list[int],
+) -> dict[int, set[str]]:
+    """Station residue immediately before each affected strict acceptance.
+
+    Must be called *before* the new acceptance is inserted/recomputed: it
+    captures the residue under the current published version so that later
+    checks can distinguish allergens the earlier backfill actually removed
+    from allergens the strict acceptance was already missing.
+    """
+    affected = set(affected_seqs)
+    rows = conn.execute(
+        """
+        SELECT seq, station_code FROM event
+        WHERE event_type = 'acceptance'
+          AND status = 'active'
+          AND strict_flag = 1
+          AND seq > ?
+        ORDER BY seq
+        """,
+        (new_seq,),
+    ).fetchall()
+    pre_states: dict[int, set[str]] = {}
+    for row in rows:
+        if int(row["seq"]) not in affected:
+            continue
+        # The newly backfilled row is already in event at this point but has
+        # no event_state yet and is not part of the old published calculation,
+        # so it must be excluded when reading the old predecessor state.
+        pre_states[int(row["seq"])] = _previous_station_state(
+            conn, row["station_code"], int(row["seq"]), exclude_seq=new_seq
+        )
+    return pre_states
+
+
+def strict_acceptance_violations(
+    conn: sqlite3.Connection,
+    *,
+    new_seq: int,
+    affected_seqs: list[int],
+    previous_pre_states: dict[int, set[str]],
+) -> list[dict[str, Any]]:
+    """Strict acceptances newly broken by the backfilled acceptance.
+
+    For each later strict acceptance reached by the targeted recomputation,
+    compare the station residue immediately before it before and after the
+    backfill. Only allergens it explicitly clears that are present in the
+    old residue but absent in the new one are reported ("newly missing").
+    Allergens it was already missing are not part of a violation.
+    """
+    affected = set(affected_seqs)
+    rows = conn.execute(
+        """
+        SELECT seq, station_code FROM event
+        WHERE event_type = 'acceptance'
+          AND status = 'active'
+          AND strict_flag = 1
+          AND seq > ?
+        ORDER BY seq
+        """,
+        (new_seq,),
+    ).fetchall()
+    violations: list[dict[str, Any]] = []
+    for row in rows:
+        seq = int(row["seq"])
+        if seq not in affected or seq not in previous_pre_states:
+            continue
+        before = previous_pre_states[seq]
+        after = _previous_station_state(conn, row["station_code"], seq)
+        cleared = _cleared_allergens(conn, seq)
+        newly_missing = sorted(cleared & (before - after))
+        if newly_missing:
+            violations.append(
+                {
+                    "seq": seq,
+                    "station_code": row["station_code"],
+                    "newly_missing_allergens": newly_missing,
+                    "cleared_allergens": sorted(cleared),
+                    "present_before_backfill": sorted(before),
+                    "present_after_backfill": sorted(after),
+                }
+            )
+    return violations
 
 
 # ---------------------------------------------------------------------------
@@ -794,21 +899,8 @@ def supplement_acceptance(
             if code not in codes:
                 codes.append(code)
 
-        conn.execute(
-            """
-            INSERT INTO event(
-                seq, event_type, batch_no, station_code, status,
-                note, created_version
-            ) VALUES (?, 'acceptance', NULL, ?, 'active', ?, ?)
-            """,
-            (seq, station_code, note, new_version),
-        )
-        for order, code in enumerate(codes):
-            conn.execute(
-                "INSERT INTO acceptance_allergen(seq, allergen_code, sort_order) VALUES (?, ?, ?)",
-                (seq, code, order),
-            )
-
+        # Own strict check runs before inserting the new row: the "previous
+        # station state" query must not see the backfilled acceptance itself.
         if strict:
             present = _previous_station_state(conn, station_code, seq)
             absent = sorted(set(codes) - present)
@@ -823,8 +915,58 @@ def supplement_acceptance(
                     },
                 )
 
+        conn.execute(
+            """
+            INSERT INTO event(
+                seq, event_type, batch_no, station_code, status,
+                note, strict_flag, created_version
+            ) VALUES (?, 'acceptance', NULL, ?, 'active', ?, ?, ?)
+            """,
+            (seq, station_code, note, 1 if strict else 0, new_version),
+        )
+        for order, code in enumerate(codes):
+            conn.execute(
+                "INSERT INTO acceptance_allergen(seq, allergen_code, sort_order) VALUES (?, ?, ?)",
+                (seq, code, order),
+            )
+
         affected = collect_affected_seqs(conn, seq, "supplement")
+
+        # Snapshot the pre-acceptance residue of every later strict acceptance
+        # reached by the targeted recomputation, while event_state still holds
+        # the current published version.
+        strict_pre_states = capture_strict_pre_states(
+            conn,
+            new_seq=seq,
+            station_code=station_code,
+            affected_seqs=affected,
+        )
+
         recompute_affected_states(conn, affected, new_version)
+
+        # Later strict acceptances must still find every allergen they list in
+        # the residue immediately before them. Only allergens removed by this
+        # backfill count; items the strict acceptance was already missing are
+        # pre-existing and do not block the change.
+        violations = strict_acceptance_violations(
+            conn,
+            new_seq=seq,
+            affected_seqs=affected,
+            previous_pre_states=strict_pre_states,
+        )
+        if violations:
+            first = violations[0]
+            raise CalculationError(
+                "严格核算失败：补录会使后续严格验收缺少其列明要清除的过敏原，已退回本次补录",
+                details={
+                    "reason": "downstream_strict_acceptance_broken",
+                    "blocked_seq": seq,
+                    "strict_acceptance_seq": first["seq"],
+                    "station_code": first["station_code"],
+                    "newly_missing_allergens": first["newly_missing_allergens"],
+                    "strict_violations": violations,
+                },
+            )
 
         old_entries = missing_for_version(conn, current)
         new_missing = calculate_current_missing(conn)

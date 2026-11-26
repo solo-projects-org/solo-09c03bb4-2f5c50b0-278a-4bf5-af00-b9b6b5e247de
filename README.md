@@ -12,6 +12,12 @@
 - 验收记录只影响该工位，且只清除该验收单显式列明的过敏原：
   - `station_state[S] = station_before - cleared_allergens`
   - 不清批次状态，也不清未列明项。
+- 验收可标记 `strict: true`。严格验收要求其列明清除的过敏原在“验收前的工位残留”中确实存在：
+  - 补录的新验收自身为 strict 时，沿用原规则：列明项验收前不在工位残留中即返回 `422 calculation_failed`。
+  - 补录一条**更早**的验收后，会沿同工位/同批次定向重算；若某条**后续已存在的 strict 验收**因此新增缺少其列明要清除的过敏原（旧状态在场、新状态缺席），则整个补录退回：返回 `422 calculation_failed`，`detail` 中给出 `strict_acceptance_seq`（那条验收的流水号）和 `newly_missing_allergens`（新增缺项），`strict_violations` 列出全部冲突验收。
+  - 该严格验收在补录前本来就缺少的项不单独拦截；普通验收（`strict=false` 或缺省）始终按原规则处理，不做此校验。
+  - 退回在同一事务内回滚：版号、验收流水快照和漏列名单全部保持补录前的现行版本，不写入新事件。
+  - `strict` 标记持久化在 SQLite 的 `event.strict_flag`；对没有该列的旧库，启动时自动 `ALTER TABLE` 迁移，并从历史 `supplement` 回执的 `request_json.strict` 回填标记，旧库中的严格验收同样受上述规则保护。
 - 标签漏列项：取每批最后一道加工后的批次过敏原集合，减去标签已声明/可映射覆盖的过敏原。
 - 补录或撤回后，从变更点沿两条可能的传播边重算：
   1. 同工位的下一条有效流水；
@@ -169,12 +175,12 @@ curl -s -X POST http://localhost:8000/api/acceptances/15/withdraw \
 本环境已实际执行：
 
 ```text
-PYTHONPATH=/workspace:/workspace/.pydeps python3 -m pytest -q /workspace/tests
-....                                                                     [100%]
-4 passed in 1.30s
+python3 -m pytest -q
+..........                                                               [100%]
+10 passed
 ```
 
-测试覆盖：
+测试覆盖（前 4 个为原有测试，后 6 个在 `tests/test_strict_backfill.py`）：
 
 1. 初始 SQLite 核算结果和流水排序；
 2. HTTP 补录的跨工位影响链、新增/解除回执；
@@ -182,23 +188,28 @@ PYTHONPATH=/workspace:/workspace/.pydeps python3 -m pytest -q /workspace/tests
 4. 核算失败返回 `422` 且现行版号/名单不变；
 5. HTTP 撤回后漏列项恢复；
 6. REST `DELETE` 撤回；
-7. 多组补录/撤回后，定向重算状态与全量重算结果完全一致。
+7. 多组补录/撤回后，定向重算状态与全量重算结果完全一致；
+8. 补录饿死同工位后续 strict 验收 → `422` 退回，回执含 `strict_acceptance_seq` 与 `newly_missing_allergens`，版号/流水/名单均不变，被拒流水不进入事件表；
+9. 补录不触碰 strict 验收列明项时正常换版，strict 标记随流水快照返回；
+10. strict 验收**补录前本就缺失**的项不单独拦截，只有“新增缺项”才拦截；
+11. 补录自身为 strict 但列明项验收前不在工位残留 → 原有自身严格校验仍生效；
+12. 跨工位链路（S1 补录 → 同批转移 → S2 的 strict 验收新增缺项）同样拦截；
+13. 用旧版 schema（无 `strict_flag` 列）手工构造的 SQLite 库，启动迁移后从历史 supplement 回执回填 strict 标记，并按新规则拦截/放行。
 
-另外用固定随机种子跑过 30 次“任意空位补录 / 撤回已补录验收”的临时核对；每次变更后的定向 `event_state` 都与同一数据库上的全量重算逐行一致（该随机脚本未放入交付测试集）。
+另外用固定随机种子跑过 30 次、每次 12 步“任意空位补录（含 strict）/ 撤回”的临时核对；每一步后的定向 `event_state` 都与同一数据库上的全量重算逐行一致，且 `app_meta.current_version` 与实际换版次数一致（该随机脚本未放入交付测试集）。
 
-还实际启动过 Uvicorn（`127.0.0.1:8011`）并用 curl/`scripts/demo.sh` 验证：
+还实际启动过 Uvicorn 并用 curl 验证了含 strict 验收的数据集：
 
 ```text
-supplement 2 [15, 20, 30, 40, 60] [50]
-resolved [('B-2602', 'MILK'), ('B-2603', 'MILK')]
-missing  [('B-2603', 'EGG')]
-stale    HTTP 409 version_conflict current_version=2
-failure  HTTP 422 calculation_failed current_version=2
-withdraw 3 [20, 30, 40, 60]
-added    [('B-2602', 'MILK'), ('B-2603', 'MILK')]
+A 同工位拦截  HTTP 422 strict_acceptance_seq=40 newly_missing=['MILK']  版号保持 1
+  退回后      version=1 flow=[40,60] events 无补录流水 missing_count 不变
+B 正常补录    HTTP 201 version=2 affected=[15,20,40,50,60] strict 标记随快照返回
+C 跨工位拦截  HTTP 422 strict_acceptance_seq=60 station=S2 newly_missing=['EGG'] 版号保持 2
+D 自身严格    HTTP 422 absent_allergens=['MILK'] 版号保持 2
+E 普通撤回    HTTP 200 version=3 漏列名单恢复
 ```
 
-`docker-compose.yml` 已用 PyYAML 解析校验；但当前交付沙箱没有 `docker` / `docker compose` 可执行程序，因此镜像 `docker compose up --build` 未在该沙箱内实际启动验证。Dockerfile 按标准 `python:3.12-slim + uvicorn` 单 worker 方式编写。
+`docker-compose.yml` 已用 PyYAML 解析校验；但当前交付沙箱没有 `docker` / `docker compose` 可执行程序，因此镜像 `docker compose up --build` 未在该沙箱内实际启动验证。Dockerfile 按标准 `python:3.12-slim + uvicorn` 单 worker 方式编写，启动命令、卷和环境变量未改动。
 
 ## 8. JSON 数据格式
 
@@ -221,12 +232,13 @@ added    [('B-2602', 'MILK'), ('B-2603', 'MILK')]
   ],
   "events": [
     {"seq": 10, "type": "process", "batch_no": "B-001", "station_code": "S1"},
-    {"seq": 15, "type": "acceptance", "station_code": "S1", "cleared_allergens": ["MILK"]}
+    {"seq": 15, "type": "acceptance", "station_code": "S1", "cleared_allergens": ["MILK"]},
+    {"seq": 20, "type": "acceptance", "station_code": "S1", "cleared_allergens": ["MILK"], "strict": true}
   ]
 }
 ```
 
-标签列项也支持纯字符串；导入和核算时会用过敏原代码、名称和别名做匹配。生产数据建议显式提供 `allergen_code`，避免自然语言别名误判。
+验收事件可选 `"strict": true`（默认 false）。标签列项也支持纯字符串；导入和核算时会用过敏原代码、名称和别名做匹配。生产数据建议显式提供 `allergen_code`，避免自然语言别名误判。
 
 ## 9. 待补事项 / 上线前建议
 

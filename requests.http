@@ -79,3 +79,32 @@ GET {{baseUrl}}/api/versions
 
 ### 11. REST 风格撤回的等价写法（若已执行第 8 步，这条会因 already_withdrawn/版号变化而冲突）
 DELETE {{baseUrl}}/api/acceptances/15?expected_version=2&reason=demo
+
+### 12. 严格验收的补录拦截（需要含 strict 验收的数据集，见 tests/test_strict_backfill.py）
+###     规则：后续 strict 验收若因本次补录“新增”缺少其列明清除的过敏原，
+###     整个补录退回（422 calculation_failed），版号、验收流水、漏列名单均不变；
+###     响应 detail 给出 strict_acceptance_seq（那条验收流水号）
+###     和 newly_missing_allergens（新增缺项），strict_violations 列出全部冲突。
+###     该验收原本就缺的项不单独拦截；普通（strict=false/缺省）验收仍按原规则处理。
+POST {{baseUrl}}/api/acceptances
+Content-Type: application/json
+
+{
+  "expected_version": 1,
+  "seq": 15,
+  "station_code": "S1",
+  "cleared_allergens": ["MILK"],
+  "note": "更早的清洁验收补录：会饿死后续严格验收 seq=40"
+}
+
+### 13. 不触碰后续严格验收列明项的补录，应正常 201 换版
+POST {{baseUrl}}/api/acceptances
+Content-Type: application/json
+
+{
+  "expected_version": 1,
+  "seq": 15,
+  "station_code": "S1",
+  "cleared_allergens": ["EGG"],
+  "note": "不影响后续 strict 验收（seq=40 只清 MILK）"
+}
