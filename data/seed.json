@@ -1,0 +1,88 @@
+{
+  "dataset_name": "示范食品厂过敏原核查数据",
+  "allergens": [
+    {"code": "MILK", "name": "乳及乳制品", "aliases": ["乳", "牛奶", "牛乳", "乳制品", "milk", "dairy"]},
+    {"code": "EGG", "name": "蛋及蛋制品", "aliases": ["蛋", "鸡蛋", "蛋液", "egg"]},
+    {"code": "SOY", "name": "大豆及其制品", "aliases": ["大豆", "黄豆", "大豆卵磷脂", "soy", "soybean"]},
+    {"code": "WHEAT", "name": "小麦及含麸质谷物", "aliases": ["小麦", "小麦粉", "面粉", "麸质", "wheat", "gluten"]},
+    {"code": "PEANUT", "name": "花生及其制品", "aliases": ["花生", "花生粉", "peanut"]}
+  ],
+  "batches": [
+    {
+      "batch_no": "B-2601",
+      "product_name": "牛乳餐包",
+      "raw_allergens": ["MILK"],
+      "label_items": [
+        {"text": "牛乳", "allergen_code": "MILK"}
+      ]
+    },
+    {
+      "batch_no": "B-2602",
+      "product_name": "鸡蛋软面包",
+      "raw_allergens": ["EGG"],
+      "label_items": [
+        {"text": "鸡蛋", "allergen_code": "EGG"}
+      ]
+    },
+    {
+      "batch_no": "B-2603",
+      "product_name": "大豆吐司",
+      "raw_allergens": ["SOY"],
+      "label_items": [
+        {"text": "大豆", "allergen_code": "SOY"}
+      ]
+    },
+    {
+      "batch_no": "B-2604",
+      "product_name": "小麦馒头",
+      "raw_allergens": ["WHEAT"],
+      "label_items": [
+        {"text": "小麦粉", "allergen_code": "WHEAT"}
+      ]
+    }
+  ],
+  "events": [
+    {
+      "seq": 10,
+      "type": "process",
+      "batch_no": "B-2601",
+      "station_code": "S1",
+      "note": "一号混合工位：牛乳餐包投料"
+    },
+    {
+      "seq": 20,
+      "type": "process",
+      "batch_no": "B-2602",
+      "station_code": "S1",
+      "note": "一号混合工位：鸡蛋软面包换产"
+    },
+    {
+      "seq": 30,
+      "type": "process",
+      "batch_no": "B-2602",
+      "station_code": "S2",
+      "note": "二号成型线：同批转工位"
+    },
+    {
+      "seq": 40,
+      "type": "process",
+      "batch_no": "B-2603",
+      "station_code": "S2",
+      "note": "二号成型线：大豆吐司换产"
+    },
+    {
+      "seq": 50,
+      "type": "process",
+      "batch_no": "B-2604",
+      "station_code": "S3",
+      "note": "独立馒头线：不应被 S1/S2 变更波及"
+    },
+    {
+      "seq": 60,
+      "type": "acceptance",
+      "station_code": "S1",
+      "cleared_allergens": ["EGG", "MILK"],
+      "note": "班末清洁验收：列明清除蛋、乳残留"
+    }
+  ]
+}

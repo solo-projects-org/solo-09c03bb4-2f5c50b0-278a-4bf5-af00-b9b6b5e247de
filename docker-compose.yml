@@ -1,0 +1,30 @@
+services:
+  allergen-check:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: factory-allergen-check:latest
+    container_name: factory-allergen-check
+    ports:
+      # Bind to localhost for the unauthenticated demo/reset endpoints.
+      - "127.0.0.1:8000:8000"
+    environment:
+      FACTORY_DB_PATH: /data/factory.db
+      SEED_ON_STARTUP: "true"
+      ENABLE_RESET: "true"
+    volumes:
+      - factory-allergen-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  factory-allergen-data:

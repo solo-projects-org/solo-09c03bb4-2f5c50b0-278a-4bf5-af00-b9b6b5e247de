@@ -1,0 +1,81 @@
+### 食品厂过敏原核查 API —— 可按顺序发送的示例请求
+### 适用于 VS Code REST Client / JetBrains HTTP Client。
+### 全新数据库的初始版号为 1；下面的补录会换到 2，撤回会换到 3。
+
+@baseUrl = http://localhost:8000
+@seenVersion = 1
+
+### 0. 可选：恢复示范数据并回到版号 1（需要 ENABLE_RESET=true，Compose 已开启）
+POST {{baseUrl}}/api/admin/reset
+
+### 1. 健康检查与 SQLite 中的现行版号
+GET {{baseUrl}}/health
+
+### 2. 查看现行验收流水和标签漏列名单（版号 1）
+GET {{baseUrl}}/api/state
+
+### 2b. 只看质检复查工作单
+GET {{baseUrl}}/api/recheck-list
+
+### 3. 查看全厂流水及每条流水后的批次/工位过敏原状态
+GET {{baseUrl}}/api/events
+
+### 4. 补录清洁验收：把 seq=15 的 S1 乳残留清掉
+###    影响链：15(S1验收) -> 20(B-2602/S1) -> 30(B-2602/S2)
+###             -> 40(B-2603/S2) -> 60(S1验收)；跳过 seq=50 的 S3 加工。
+POST {{baseUrl}}/api/acceptances
+Content-Type: application/json
+
+{
+  "expected_version": {{seenVersion}},
+  "seq": 15,
+  "station_code": "S1",
+  "cleared_allergens": ["MILK"],
+  "note": "补录：一号混合工位清洗验收，清除乳残留"
+}
+
+### 5. 补录成功后查看版号 2 的现行名单
+GET {{baseUrl}}/api/state
+
+### 6. 故意携带旧版号 1 再补录，应得到 409；响应内含现行版号 2 的快照
+POST {{baseUrl}}/api/acceptances
+Content-Type: application/json
+
+{
+  "expected_version": 1,
+  "seq": 16,
+  "station_code": "S1",
+  "cleared_allergens": ["MILK"]
+}
+
+### 7. 可选：严格核算失败示例。当前为版号 2；S1 在 seq=99 前没有 WHEAT 残留。
+###    应返回 422 calculation_failed，版号和名单仍保持 2。
+POST {{baseUrl}}/api/acceptances
+Content-Type: application/json
+
+{
+  "expected_version": 2,
+  "seq": 99,
+  "station_code": "S1",
+  "cleared_allergens": ["WHEAT"],
+  "strict": true,
+  "note": "故意提交与工位残留不一致的严格验收"
+}
+
+### 8. 撤回 seq=15；必须携带补录后看到的版号 2
+POST {{baseUrl}}/api/acceptances/15/withdraw
+Content-Type: application/json
+
+{
+  "expected_version": 2,
+  "reason": "验收单编号录入错误，撤回重核"
+}
+
+### 9. 撤回后查看版号 3：MILK 漏列项重新增加
+GET {{baseUrl}}/api/state
+
+### 10. 查看换版/回执历史
+GET {{baseUrl}}/api/versions
+
+### 11. REST 风格撤回的等价写法（若已执行第 8 步，这条会因 already_withdrawn/版号变化而冲突）
+DELETE {{baseUrl}}/api/acceptances/15?expected_version=2&reason=demo

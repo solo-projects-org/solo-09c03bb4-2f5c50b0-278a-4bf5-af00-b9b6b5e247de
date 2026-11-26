@@ -1,0 +1,14 @@
+.git
+.gitignore
+.pytest_cache
+**/__pycache__
+*.pyc
+.venv
+.pydeps
+factory_allergen.db
+factory_allergen.db-wal
+factory_allergen.db-shm
+**/*.db
+**/*.db-wal
+**/*.db-shm
+*.log
